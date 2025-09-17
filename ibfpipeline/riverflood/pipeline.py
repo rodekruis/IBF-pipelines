@@ -8,7 +8,7 @@ from ibfpipeline.core.logger import logger
 
 
 class Pipeline:
-    """Base class for flood data pipeline"""
+    """River flood data pipeline"""
 
     def __init__(self, settings: Settings, secrets: Secrets, country: str):
         self.settings = settings

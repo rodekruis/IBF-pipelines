@@ -1,12 +1,5 @@
-from ibfpipeline.core.secrets import Secrets
-from ibfpipeline.core.settings import Settings
-from ibfpipeline.drought.data import (
-    PipelineDataSets,
-    ForecastDataUnit,
-    RainfallDataUnit,
-    RainfallClimateRegionDataUnit,
-)
-from ibfpipeline.drought.load import Load
+from ibfpipeline.core.module import PipelineModule
+from ibfpipeline.drought.data import ForecastRegionDataUnit
 from ibfpipeline.drought.utils import replace_year_month
 import os
 from datetime import datetime
@@ -14,6 +7,8 @@ import geopandas as gpd
 import pandas as pd
 import xarray as xr
 from rasterstats import zonal_stats
+import time
+import cdsapi
 from rasterio.transform import from_origin
 from rasterio.crs import CRS
 import rasterio
@@ -79,77 +74,29 @@ def convert_to_mm_per_month(hindcast, forecast):
     return ds, ds2
 
 
-class Extract:
+class Extract(PipelineModule):
     """Extract river discharge data from external sources"""
 
-    def __init__(
-        self,
-        settings: Settings = None,
-        secrets: Secrets = None,
-        data: PipelineDataSets = None,
-    ):
-        self.source = None
-        self.country = None
-        self.secrets = None
-        self.settings = None
+    def __init__(self, **kwargs):
+        super().__init__(
+            settings_to_check=[],
+            secrets_to_check=[],
+            **kwargs,
+        )
+        self.source = "ECMWF"
         self.inputPathGrid = "./data/input"
         self.outputPathGrid = "./data/output"
-        self.confgPath = "./config"
-        self.load = Load()
         if not os.path.exists(self.inputPathGrid):
             os.makedirs(self.inputPathGrid)
         if not os.path.exists(self.outputPathGrid):
             os.makedirs(self.outputPathGrid)
-        if settings is not None:
-            self.set_settings(settings)
-            self.load.set_settings(settings)
-        if secrets is not None:
-            self.set_secrets(secrets)
-            self.load.set_secrets(secrets)
-        self.data = data
 
-    def set_settings(self, settings):
-        """Set settings"""
-        if not isinstance(settings, Settings):
-            raise TypeError(f"invalid format of settings, use settings.Settings")
-        self.settings = settings
-
-    def set_secrets(self, secrets):
-        """Set secrets based on the data source"""
-        if not isinstance(secrets, Secrets):
-            raise TypeError(f"invalid format of secrets, use secrets.Secrets")
-        self.secrets = secrets
-
-    def set_source(self, source_name, secrets: Secrets = None):
-        """Set the data source"""
-        if source_name is not None:
-            if source_name not in supported_sources:
-                raise ValueError(
-                    f"Source {source_name} is not supported."
-                    f"Supported sources are {', '.join(supported_sources)}"
-                )
-            else:
-                self.source = source_name
-                self.inputPathGrid = os.path.join(self.inputPathGrid, self.source)
-        else:
-            raise ValueError(
-                f"Source not specified; provide one of {', '.join(supported_sources)}"
-            )
-        if secrets is not None:
-            self.set_secrets(secrets)
-        elif self.secrets is not None:
-            self.set_secrets(self.secrets)
-        else:
-            raise ValueError(f"Set secrets before setting source")
-        return self
-
-    def get_data(self, country: str, source: str = None):
+    def get_data(self):
         """Get river discharge data from source and return AdminDataSet"""
-        if source is None and self.source is None:
-            raise RuntimeError("Source not specified, use set_source()")
-        elif self.source is None and source is not None:
-            self.source = source
-        self.country = country
+        if self.source not in supported_sources:
+            raise ValueError(
+                f"Source {self.source} is not supported, supported sources are: {supported_sources}"
+            )
         if self.source == "ECMWF":
             self.prepare_ecmwf_data()
             self.extract_ecmwf_data()
@@ -172,7 +119,7 @@ class Extract:
         # Download netcdf file
         logging.info(f"downloading ecmwf data ")
         try:
-            self.load.download_ecmwf_forecast(
+            self.download_ecmwf_forecast(
                 country,
                 self.inputPathGrid,
                 current_year,
@@ -429,19 +376,17 @@ class Extract:
         )
         tprate_forecast_mean.attrs["units"] = "mm"
 
-        for (
-            climateRegion
-        ) in self.data.threshold_climateregion.get_climate_region_codes():
+        for climateRegion in self.data.threshold_climateregion.get_ids():
             pcodes = self.data.threshold_climateregion.get_data_unit(
-                climate_region_code=climateRegion
+                _id=climateRegion
             ).pcodes
             admin_level_ = self.data.threshold_climateregion.get_data_unit(
-                climate_region_code=climateRegion
+                _id=climateRegion
             ).adm_level
             climateRegionName = self.data.threshold_climateregion.get_data_unit(
-                climate_region_code=climateRegion
-            ).climate_region_name
-            geofile = self.load.get_adm_boundaries(country, admin_level_)
+                _id=climateRegion
+            ).name
+            geofile = self.load.get_adm_boundaries(admin_level_)
             climateRegionPcodes = pcodes[f"{admin_level_}"]
             filtered_gdf = geofile[
                 geofile[f"adm{admin_level_}_pcode"].isin(climateRegionPcodes)
@@ -566,18 +511,18 @@ class Extract:
                     percentage_greater_than_zero
                     > trigger_on_minimum_admin_area_in_drought_extent
                 ):
-                    triggered = 1
+                    triggered = True
                 else:
-                    triggered = 0
+                    triggered = False
 
                 logging.info(
                     f"upserting data for climate region {climateRegion} for month {month} trigger status {triggered} likelihood {likelihood}"
                 )
                 self.data.rainfall_climateregion.timestamp = data_timestamp
                 self.data.rainfall_climateregion.upsert_data_unit(
-                    ForecastDataUnit(
-                        climate_region_code=climateRegion,
-                        climate_region_name=climateRegionName,
+                    ForecastRegionDataUnit(
+                        _id=climateRegion,
+                        name=climateRegionName,
                         lead_time=lead_time,  # theck this -1
                         tercile_lower=forecastData["tercile_lower"][month],
                         tercile_upper=forecastData["tercile_upper"][month],
@@ -760,3 +705,88 @@ class Extract:
             }
         )
         return raster_files
+
+    def download_ecmwf_forecast(self, country, data_dir, current_year, current_month):
+        """Download ECMWF seasonal hindcast data for historical period
+        Args:
+            country (str): Country name
+            data_dir (str): Directory to save data
+            current_year (str): Current year
+            current_month (str): Current month
+        """
+        gdf = self.load.get_adm_boundaries(1)
+
+        min_x, min_y, max_x, max_y = gdf.total_bounds
+
+        KEY = os.getenv("CDSAPI_KEY")
+        URL = "https://cds.climate.copernicus.eu/api"
+
+        c = cdsapi.Client(url=URL, key=KEY, wait_until_complete=False, delete=False)
+
+        # Forecast data request
+        dataset = "seasonal-monthly-single-levels"
+        request = {
+            "originating_centre": "ecmwf",
+            "system": "51",
+            "variable": ["total_precipitation"],
+            "product_type": ["monthly_mean"],
+            "year": [current_year],
+            "month": [current_month],
+            "leadtime_month": ["1", "2", "3", "4", "5", "6"],
+            "data_format": "grib",
+            "area": [
+                int(x) for x in [max_y + 1, min_x - 1, min_y - 1, max_x + 1]
+            ],  # North, West, South, East
+        }
+        target = f"{data_dir}/ecmwf_seas5_forecast_monthly_tp.grib"
+        c.retrieve(dataset, request, target)
+
+        sleep = 30
+        time.sleep(sleep)
+
+        request = {
+            "originating_centre": "ecmwf",
+            "system": "51",
+            "variable": ["total_precipitation"],
+            "product_type": ["monthly_mean"],
+            "year": [
+                "1991",
+                "1992",
+                "1993",
+                "1994",
+                "1995",
+                "1996",
+                "1997",
+                "1998",
+                "1999",
+                "2000",
+                "2001",
+                "2002",
+                "2003",
+                "2004",
+                "2005",
+                "2006",
+                "2007",
+                "2008",
+                "2009",
+                "2010",
+                "2011",
+                "2012",
+                "2013",
+                "2014",
+                "2015",
+                "2016",
+                "2017",
+                "2018",
+                "2019",
+                "2020",
+            ],
+            "month": ["03"],
+            "leadtime_month": ["1", "2", "3", "4", "5", "6"],
+            "data_format": "grib",
+            "area": [
+                int(x) for x in [max_y + 1, min_x - 1, min_y - 1, max_x + 1]
+            ],  # North, West, South, East
+        }
+        target = f"{data_dir}/ecmwf_seas5_hindcast_monthly_tp.grib"
+        c.retrieve(dataset, request, target)

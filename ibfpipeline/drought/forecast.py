@@ -1,7 +1,10 @@
-from ibfpipeline.core.secrets import Secrets
-from ibfpipeline.core.settings import Settings
-from ibfpipeline.drought.data import PipelineDataSets, ForecastDataUnit
-from ibfpipeline.drought.load import Load
+from ibfpipeline.core.module import PipelineModule
+from ibfpipeline.drought.data import (
+    DroughtPipelineDataSets,
+    ForecastRegionDataUnit,
+    ForecastAdminDataUnit,
+)
+from ibfpipeline.drought.load import DroughtLoad
 from ibfpipeline.drought.utils import replace_year_month
 from datetime import datetime, date, timedelta
 from typing import List
@@ -19,23 +22,6 @@ import rioxarray
 import warnings
 
 warnings.simplefilter("ignore", category=RuntimeWarning)
-
-
-def merge_rasters(raster_filepaths: list) -> tuple:
-    """Merge rasters into a single one, return the merged raster and its metadata"""
-    if len(raster_filepaths) > 0:
-        with rasterio.open(raster_filepaths[0]) as src:
-            out_meta = src.meta.copy()
-    mosaic, out_trans = merge(raster_filepaths)
-    out_meta.update(
-        {
-            "driver": "GTiff",
-            "height": mosaic.shape[1],
-            "width": mosaic.shape[2],
-            "transform": out_trans,
-        }
-    )
-    return mosaic, out_meta
 
 
 def clip_raster(
@@ -59,8 +45,8 @@ def clip_raster(
 
 
 def classify_alert(
-    triggered: str,
-    likelihood,
+    triggered: bool,
+    likelihood: float,
     classify_alert_on: str,
     alert_on_minimum_probability,
 ) -> str:
@@ -106,22 +92,17 @@ def classify_alert(
     return alert_class
 
 
-class Forecast:
+class Forecast(PipelineModule):
     """
     Forecast flood events based on river discharge data
     """
 
-    def __init__(
-        self,
-        settings: Settings = None,
-        secrets: Secrets = None,
-        data: PipelineDataSets = None,
-    ):
-        self.secrets = None
-        self.settings = None
-        self.set_settings(settings)
-        self.set_secrets(secrets)
-        self.load = Load(settings=self.settings, secrets=self.secrets)
+    def __init__(self, **kwargs):
+        super().__init__(
+            settings_to_check=[],
+            secrets_to_check=[],
+            **kwargs,
+        )
         self.input_data_path: str = "data/input"
         self.output_data_path: str = "data/output"
         self.drought_extent_raster: str = (
@@ -129,21 +110,6 @@ class Forecast:
         )  # 'rainfall_forecast_0-month changed to drought_extent_raster
         self.pop_raster: str = self.input_data_path + "/population_density.tif"
         self.aff_pop_raster: str = self.output_data_path + "/affected_population.tif"
-        self.data = data
-
-    def set_settings(self, settings):
-        """Set settings"""
-        if not isinstance(settings, Settings):
-            raise TypeError(f"invalid format of settings, use settings.Settings")
-        # settings.check_settings(["global_flood_maps_url"]) #not needed for drought pipeline
-        self.settings = settings
-
-    def set_secrets(self, secrets):
-        """Set secrets based on the data source"""
-        if not isinstance(secrets, Secrets):
-            raise TypeError(f"invalid format of secrets, use secrets.Secrets")
-        secrets.check_secrets([])
-        self.secrets = secrets
 
     def compute_forecast(self, debug: bool = False, datestart: datetime = date.today()):
         """
@@ -163,7 +129,7 @@ class Forecast:
         3. compute people affected
         """
         self.__compute_triggers(debug=debug, datestart=datestart)
-        if self.data.forecast_admin.is_any_triggered():
+        if any([x.triggered for x in self.data.forecast_admin.data_units]):
             self.__compute_affected_pop()
 
     def __compute_triggers(
@@ -221,12 +187,10 @@ class Forecast:
                     raise ValueError("climate region not defined in config file ") 
         """
 
-        for (
-            climateregion
-        ) in self.data.threshold_climateregion.get_climate_region_codes():
+        for climateregion in self.data.threshold_climateregion.get_ids():
             for lead_time in range(0, 6):
                 pcodes = self.data.threshold_climateregion.get_data_unit(
-                    climate_region_code=climateregion
+                    _id=climateregion
                 ).pcodes
                 output_file = f"{self.output_data_path}/rlower_tercile_probability_{lead_time}-month_{country}.tif"
 
@@ -234,11 +198,9 @@ class Forecast:
                 rlower_tercile_probability = rioxarray.open_rasterio(output_file)
                 for adm_level in admin_levels:
                     climateRegionPcodes = pcodes[f"{adm_level}"]
-                    admin_boundary = self.load.get_adm_boundaries(country, adm_level)
-                    climate_data_unit = (
-                        self.data.rainfall_climateregion.get_climate_region_data_unit(
-                            climateregion, lead_time
-                        )
+                    admin_boundary = self.load.get_adm_boundaries(adm_level)
+                    climate_data_unit = self.data.rainfall_climateregion.get_data_unit(
+                        climateregion, lead_time
                     )
                     tercile_lower = climate_data_unit.tercile_lower
                     likelihood = climate_data_unit.likelihood
@@ -259,9 +221,9 @@ class Forecast:
                     )
                     self.data.forecast_climateregion.timestamp = data_timestamp
                     self.data.forecast_climateregion.upsert_data_unit(
-                        ForecastDataUnit(
-                            climate_region_code=climateregion,
-                            adm_level=adm_level,
+                        ForecastRegionDataUnit(
+                            _id=climateregion,
+                            name=climate_data_unit.name,
                             lead_time=lead_time,  ########## check this
                             triggered=triggered,
                             alert_class=alert_class,
@@ -294,9 +256,9 @@ class Forecast:
                             percentage_greater_than_zero
                             > trigger_on_minimum_admin_area_in_drought_extent
                         ):
-                            triggered = 1
+                            triggered = True
                         else:
-                            triggered = 0
+                            triggered = False
 
                         alert_class_admin = classify_alert(
                             triggered,
@@ -306,16 +268,13 @@ class Forecast:
                         )
                         self.data.forecast_admin.timestamp = data_timestamp
                         self.data.forecast_admin.upsert_data_unit(
-                            ForecastDataUnit(
+                            ForecastAdminDataUnit(
                                 pcode=pcode,
                                 adm_level=adm_level,
                                 lead_time=lead_time,  ########## check this
                                 triggered=triggered,
                                 alert_class=alert_class_admin,
-                                # likelihood=likelihood,
-                                # tercile_lower=tercile_lower,
                                 forecast=forecast,
-                                # tercile_upper=tercile_upper,
                             )
                         )
 
@@ -374,18 +333,8 @@ class Forecast:
         for adm_lvl in self.settings.get_country_setting(country, "admin-levels"):
 
             # get adm boundaries
-            gdf_adm = self.load.get_adm_boundaries(
-                self.data.forecast_admin.country, adm_lvl
-            )
+            gdf_adm = self.load.get_adm_boundaries(adm_lvl)
             gdf_aff_pop, gdf_pop = pd.DataFrame(), pd.DataFrame()
-            """ 
-            for climateRegion in climateRegions:#merged_data['Climate_Region_code'].unique().tolist():
-                pcodes=self.data.threshold_climateregion.get_data_unit(climate_region_code=climateRegion).pcodes           
-
-                climateRegionPcodes=pcodes[f'{adm_lvl}']
-                filtered_gdf = gdf_adm[gdf_adm[f'adm{adm_lvl}_pcode'].isin(climateRegionPcodes)]
-                filtered_gdf['placeCode']= filtered_gdf[f'adm{adm_lvl}_pcode']               
-            """
 
             for lead_time in self.data.forecast_admin.get_lead_times():
                 aff_pop_raster_lead_time = self.aff_pop_raster.replace(

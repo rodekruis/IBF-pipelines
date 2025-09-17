@@ -1,9 +1,9 @@
 from ibfpipeline.drought.extract import Extract
 from ibfpipeline.drought.forecast import Forecast
-from ibfpipeline.drought.load import Load
+from ibfpipeline.drought.load import DroughtLoad
 from ibfpipeline.core.secrets import Secrets
 from ibfpipeline.core.settings import Settings
-from ibfpipeline.drought.data import PipelineDataSets
+from ibfpipeline.drought.data import DroughtPipelineDataSets
 from datetime import datetime, date, timedelta
 import logging
 import json
@@ -17,27 +17,37 @@ logging.getLogger("requests_oauthlib").setLevel(logging.WARNING)
 
 
 class Pipeline:
-    """Base class for flood data pipeline"""
+    """Drought data pipeline"""
 
     def __init__(self, settings: Settings, secrets: Secrets, country: str):
         self.settings = settings
         if country not in [c["name"] for c in self.settings.get_setting("countries")]:
             raise ValueError(f"No config found for country {country}")
         self.country = country
-        self.load = Load(settings=settings, secrets=secrets)
-        self.data = PipelineDataSets(country=country, settings=settings)
-        self.data.threshold_climateregion = self.load.get_pipeline_data(
-            data_type="climate-region", country=self.country
+
+        # Initialize empty data sets
+        self.data = DroughtPipelineDataSets(country=country, settings=settings)
+
+        # Initialize pipeline modules
+        self.load = DroughtLoad(
+            country=country, settings=settings, secrets=secrets, data=self.data
         )
         self.extract = Extract(
+            country=country,
             settings=settings,
             secrets=secrets,
             data=self.data,
         )
         self.forecast = Forecast(
+            country=country,
             settings=settings,
             secrets=secrets,
             data=self.data,
+        )
+
+        # Load thresholds
+        self.data.threshold_climateregion = self.load.get_pipeline_data(
+            data_type="climate-region", country=self.country
         )
 
     def run_pipeline(
@@ -65,26 +75,6 @@ class Pipeline:
             self.forecast.compute_forecast(debug=debug, datestart=datestart)
 
         if send:
-            if not forecast:
-                logging.info("get drought forecasts from storage")
-                self.data.forecast_climateregion = self.load.get_pipeline_data(
-                    data_type="seasonal-rainfall-forecast-climate-region",
-                    country=self.country,
-                    start_date=datestart,
-                    end_date=datestart
-                    + timedelta(
-                        days=1
-                    ),  # TODO: to sync with upload vars current_month, current_year
-                )
-                self.data.forecast_admin = self.load.get_pipeline_data(
-                    data_type="seasonal-rainfall-forecast",
-                    country=self.country,
-                    start_date=datestart,
-                    end_date=datestart
-                    + timedelta(
-                        days=1
-                    ),  # TODO: to sync with upload vars current_month, current_year
-                )
             logging.info("send data to IBF API")
             self.load.send_to_ibf_api(
                 forecast_data=self.data.forecast_admin,
